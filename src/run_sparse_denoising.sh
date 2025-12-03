@@ -1,0 +1,1 @@
+python train_model.py --dataset Cora --net GCN --data_split sparse --denoise_default GCN

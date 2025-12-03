@@ -1,7 +1,7 @@
 from dataset_utils import DataLoader
 from utils import *
 from GNN_models import *
-from denoise_jointly import denoise_jointly, denoise_jointly_large
+from denoise_jointly import denoise_jointly, denoise_jointly_large, denoise_jointly_sparse
 
 import argparse
 import torch
@@ -274,8 +274,8 @@ if __name__ == '__main__':
                         choices=['Yes', 'No'],
                         default='No', help="Use a denoisng method")
     parser.add_argument('--denoise_type', type=str,
-                        choices=['jointly'],
-                        default='jointly', help="Type of denoising, only jointly implemented")
+                        choices=['jointly', 'sparse'],
+                        default='sparse', help="Type of denoising, can be jointly or sparse (sparse is joint and very scalable)")
     parser.add_argument('--denoise_A', type=str,
                         choices=['Yes', 'No'],
                         default='Yes', help="If denoise, denoise the adjacency matrix")
@@ -431,7 +431,8 @@ if __name__ == '__main__':
     # nets
     gnn_name = args.net
     if gnn_name == 'GCN':
-        if args.dataset.lower() in ['twitch-gamers', 'penn94']:
+        # Using the GCN large net for an initial run
+        if args.dataset.lower() in ['ogbn-products', 'twitch-gamers', 'penn94']:
             Net = GCN_large
         elif args.dataset.lower() in ['roman-empire', 'amazon-ratings', 'minesweeper', 'tolokers', 'questions']:
             Net = HeteroGCN
@@ -523,18 +524,26 @@ if __name__ == '__main__':
     else:
         device = torch.device('cpu')
 
+    # Begin denoising and rewiring
+
     # Denoising
     if args.denoise:
-        data.Lambda = 0.5
+        data.Lambda = 0.5  # Explicit parameter override, TODO: change this
         data.n = len(data.y)
-        if args.denoise_type == 'jointly':
+        # New condition for sparse denoising
+        if args.denoise_type == "sparse":
+            args.rewired_index_A = min(args.rewired_index_A, len(data.y))
+            args.rewired_index_X = min(args.rewired_index_X, len(data.y))
+            denoise_jointly_sparse(data, args, device)
+
+        elif args.denoise_type == 'jointly':
             if args.rewired_index_A > len(data.y):
                 args.rewired_index_A = len(data.y)
                 if args.rewired_index_X > len(data.y):
                     args.rewired_index_X = len(data.y)
                 print(f"rewire_index is too large, set to the maximum value {args.rewire_index}")
             if args.dataset.lower() in ['questions', 'twitch-gamers', 'penn94']:
-                data = denoise_jointly_large(data, args, 'cpu')
+                data = denoise_jointly_large(data, args, 'cpu')  # Why is this using CPU?
             else:
                 data = denoise_jointly(data, args, device)
             if args.show_class_dist:
@@ -718,6 +727,8 @@ if __name__ == '__main__':
         data_plot = copy.deepcopy(data)
         data_plot.edge_attr = torch.ones(data_plot.edge_index.shape[1], 1)
         plot_class_dist(data_plot)
+
+    # End Graph Rewiring stage
 
     print("H(G) after denoise and/or rewire: ", torch_geometric.utils.homophily(data.edge_index, data.y))
     Results0 = []

@@ -3,6 +3,136 @@ import torch_geometric
 import copy
 from tqdm import tqdm
 import torch
+from types import SimpleNamespace
+
+# Sparse import for top-k eigen computation
+from torch_sparse import spmm
+
+
+def randomized_sparse_svd(X, k, iter=2):
+    """
+    Computes the svd of the feature matrix using the block power method
+    Ensures sparse computations
+
+    Args:
+        X (ndarray): The feature matrix to return
+        k (int): The number of singular values to compute
+        n (int): The number of iterations to use for computation
+    """
+
+    N, F = X.shape
+
+    omega = torch.randn(F, k, device=X.device)
+    Y = X @ omega
+    Q, _ = torch.linalg.qr(Y)
+
+    for i in range(iter):
+        Z = X.T @ Q
+        Q, _ = torch.linalg.qr(X @ (torch.linalg.qr(Z)[0]))
+
+    B = Q.T @ X
+    Ub, S, Vt = torch.linalg.svd(B, full_matrices=False)
+    U = Q @ Ub
+
+    return U, S, Vt.T
+
+
+def sparse_mat_vec(edge_index, edge_weight, x, num_nodes):
+    """
+    Performs sparse matrix / vector multiplication where edge_index is a sparse representation
+    and x is dense
+    """
+
+    # Use torch.sparse.mm probably
+    return spmm(edge_index, edge_weight, num_nodes, num_nodes, x)
+
+
+def topk_eigen_sparse(edge_index, edge_weight, N, k, iter=8):
+    """
+    Computes the k most significant (largest) eigenvalues from the edge indices
+
+    Args:
+        edge_index (ndarray) The indices (i, j) that denote an edge between Ui and Uj
+        N (int): The number of nodes in the graph
+        k (int): The number of eigenvectors to select
+    """
+
+    # starting with a randomized matrix
+    Q = torch.randn(N, k, device=edge_index.device)
+    Q, _ = torch.linalg.qr(Q)  # Orthonormalize
+
+    for i in range(iter):
+        # Multiplying and normalizing
+        Z = sparse_mat_vec(edge_index, edge_weight, Q, N)
+        Q, _ = torch.linalg.qr(Z)
+
+    B = Q.T @ sparse_mat_vec(edge_index, edge_weight, Q, N)
+
+    evals, S = torch.linalg.eigh(B)
+    evals = evals.flip(0)
+    S = S.flip(1)
+    V = Q @ S
+
+    return evals, V
+
+
+def per_edge_update(edge_index, VA_old, VA_new, la):
+    """
+    Computes the delta contributions for each edge
+    """
+
+    src, dst = edge_index
+
+    src_old = VA_old[src]
+    dst_old = VA_old[dst]
+    src_new = VA_new[src]
+    dst_new = VA_new[dst]
+
+    diff = (src_new * dst_new) - (src_old * dst_old)
+
+    return diff @ la.to(diff.device)
+
+
+def prune_edges(edge_index, edge_weight, score, N, keep=0.9, min_degree=1):
+    """
+    Prunes noisy edges based on their score (E,)
+    Keeps a number of nodes globally, but also a certain number to/from each node
+    """
+
+    E = edge_weight.size(0)
+
+    kth = max(1, int((1.0 - keep) * E))
+    if kth <= 0:
+            return edge_index, edge_weight
+    
+    # Sampling to estimate quantile, because otherwise the tensor is too large
+    sample = score[torch.randperm(N)[:2_000_000]]
+    thresh = torch.quantile(sample, q=1.0 - keep)
+    mask = score >= thresh
+    # ensure min_degree: naive safeguard (optional, could be expensive)
+    # compute degrees of surviving edges
+    new_edge_index = edge_index[:, mask]
+    new_edge_weight = edge_weight[mask]
+    # ensure not isolating nodes - if some node degree becomes 0, keep its highest-scoring incident edge
+    deg = torch.zeros((N,), dtype=torch.long, device=edge_index.device)
+    deg = deg.index_add(0, new_edge_index[0], torch.ones(new_edge_index.size(1), device=edge_index.device, dtype=torch.long))
+    isolated = torch.nonzero(deg == 0).squeeze()
+    if isolated.numel() > 0:
+        # for each isolated node, find its best original incident edge and re-add it
+        src_all, dst_all = edge_index
+        for node in isolated.tolist():
+            # find incident edge indices
+            mask_incident = (src_all == node)
+            if mask_incident.any():
+                cidx = torch.nonzero(mask_incident, as_tuple=False).flatten()
+                
+                best_local = torch.argmax(score[cidx])
+                best_idx = cidx[best_local]
+
+                # append best edge
+                new_edge_index = torch.cat([new_edge_index, edge_index[:, best_idx].unsqueeze(1)], dim=1)
+                new_edge_weight = torch.cat([new_edge_weight, edge_weight[best_idx].unsqueeze(0)])
+    return new_edge_index, new_edge_weight
 
 
 def find_largest(matrix: torch.tensor, k: int) -> torch.tensor:
@@ -329,7 +459,8 @@ def denoise_jointly_large(data, args, device):
     # Main loop for denoising
     for iteration in tqdm(range(args.denoise_iterations), desc="Denoising"):
         # Decomposition
-        VX, s, U = sp_linalg.svds(X.numpy(), k=args.rewired_index_X)
+        # VX, s, U = sp_linalg.svds(X.numpy(), k=args.rewired_index_X)
+        VX, s, U = randomized_sparse_svd(X.numpy(), k=args.rewired_index_x)  # Adding sparse svd approximation
         VX = torch.tensor(VX.copy())
         s = torch.tensor(s.copy())
         U = torch.tensor(U.copy())
@@ -466,4 +597,226 @@ def denoise_jointly_large(data, args, device):
         wandb.run.summary["edges/denoised"] = (A != 0).sum().item()
     else:
         print("Number of edges denoised A: ", (A != 0).sum().item())
+    return new_data
+
+
+def denoise_jointly_sparse(dataset, args, device):
+    """
+    Denoises a very large graph jointly using sparse methods with the given arguments
+    Utilizes the block power method for svd computation, and matrix-free Lanczos for eigenvalue computation
+    Args:
+        dataset: PyG data
+        args: arguments from argparse
+        device: device to run the operations on (cuda or cpu)
+
+    Returns: denoised PyG data object
+    """
+
+    # Defining data
+    data = dataset[0]
+    X = data.x.to(device)
+    N = data.num_nodes
+    edge_index = data.edge_index.to(device)
+    edge_weight = data.edge_attr.to(device) if (hasattr(data, "edge_attr") and data.edge_attr is not None) else torch.ones(edge_index.size(1), device=device)
+    
+    # Build a local arguments object with defaults so we reference a single local object
+    local_args = SimpleNamespace(
+        rewired_index_X=getattr(args, "rewired_index_X", 12),
+        rewired_index_A=getattr(args, "rewired_index_A", 12),
+        denoise_offset=getattr(args, "denoise_offset", 0),
+        denoise_power_iter=getattr(args, "denoise_power_iter", 8),
+        prune_keep_fraction=getattr(args, "prune_keep_fraction", 0.97),
+        alpha_feat=getattr(args, "alpha_feat", 0.4),
+        beta_struct=getattr(args, "beta_struct", 0.6),
+        abs_ordering=getattr(args, "abs_ordering", False),
+        rewired_ratio_A=getattr(args, "rewired_ratio_A", 0.03),
+        rewired_ratio_X=getattr(args, "rewired_ratio_X", 0.03),
+        use_node_attr=getattr(args, "use_node_attr", True),
+        use_edge_attr=getattr(args, "use_edge_attr", True),
+        denoise_iterations=getattr(args, "denoise_iterations", 1),
+        denoise_X_k=getattr(args, "denoise_X_k", 0),
+        denoise_X_eps=getattr(args, "denoise_X_eps", 1e-6),
+        denoise_X=getattr(args, "denoise_X", True),
+        rewired_ratio_X_non_binary=getattr(args, "rewired_ratio_X_non_binary", None),
+        wandb_log=getattr(args, "wandb_log", True),
+        edge_update_batch=getattr(args, "edge_update_batch", 1_000_000),
+    )
+
+    # Main loop for denoising
+    for iteration in tqdm(range(local_args.denoise_iterations), desc="Denoising"):
+        # Decomposition
+        Ux, Sx, Vx = randomized_sparse_svd(X, k=local_args.rewired_index_X)  # Adding sparse svd approximation
+        la, VA = topk_eigen_sparse(edge_index, edge_weight, N, k=(local_args.rewired_index_A + local_args.denoise_offset), iter=local_args.denoise_power_iter)
+
+        if not local_args.abs_ordering:
+            abs_la, idxs = torch.sort(torch.abs(la), descending=True)
+            idxs = idxs[:(local_args.rewired_index_A + local_args.denoise_offset)]
+            la = la[idxs]
+            VA = VA[:, idxs]
+
+        VA_for_align = VA[:, local_args.denoise_offset: local_args.denoise_offset + local_args.rewired_index_A]
+        la_for_align = la[local_args.denoise_offset: local_args.denoise_offset + local_args.rewired_index_A] if la.numel() >= local_args.denoise_offset + local_args.rewired_index_A else la
+
+        VA_for_align = VA_for_align.to(device)
+        Ux = Ux.to(device)
+
+        # preserve device and avoid creating a new tensor via torch.tensor (which may copy to CPU)
+        Ux_new = Ux.clone().detach().to(device)
+
+        overlap = (Ux.T @ VA_for_align)
+
+        for i in range(min(local_args.rewired_index_X, overlap.shape[0])):
+            row = overlap[i]
+            maxj = torch.argmax(torch.abs(row))
+            sign = torch.sign(row[maxj]).to(device)
+
+            Ux_new[:, i] = (1.0 - local_args.rewired_ratio_X * Ux[:, i] + local_args.rewired_ratio_X * sign * VA_for_align[:, maxj])
+
+        # Reconstructing new features
+
+        S_diag = Sx.to(device)
+        # X_low = (Ux @ S_diag) @ Vx.T.to(device)
+        # X_low_new = (Ux_new @ S_diag) @ Vx.T.to(device)
+        # new_X = X + (X_low_new - X_low)
+        # new_X = X + ((Ux - Ux_new) * S_diag) @Vx.T.to(device)
+
+        # Chunking to reduce peak memory usage
+        new_X = torch.empty_like(X)
+        chunk_rows = 2000
+        for i in range(0, N, chunk_rows):
+            i2 = min(i + chunk_rows, N)
+            chunk_diff = (Ux_new[i:i2] - Ux[i:i2]) * S_diag
+            delta_chunk = chunk_diff @ Vx.T.to(device)
+            new_X[i:i2] = X[i:i2] + delta_chunk
+
+        if local_args.use_node_attr:
+            if iteration == local_args.denoise_iterations - 1:
+                if local_args.denoise_X_k > 0:
+                    # keep only top-k features per node (simple top-k)
+                    k = local_args.denoise_X_k
+                    vals, idxs = torch.topk(new_X.abs(), k=k, dim=1)
+                    mask = torch.zeros_like(new_X, dtype=torch.bool)
+                    mask.scatter_(1, idxs, True)
+                    flip_X = new_X.clone()
+                    flip_X[~mask] = 0.0
+                else:
+                    # clip small values
+                    eps = local_args.denoise_X_eps
+                    flip_X = new_X.clone()
+                    flip_X[flip_X.abs() < eps] = 0.0
+            else:
+                flip_X = new_X
+        else:
+            # simple non-binary mixing
+            if iteration == local_args.denoise_iterations - 1 and local_args.rewired_ratio_X_non_binary is not None:
+                rrate = local_args.rewired_ratio_X_non_binary
+                flip_X = (1 - rrate) * X + rrate * new_X
+            else:
+                flip_X = new_X
+
+        # update X if requested
+        if local_args.denoise_X:
+            X = flip_X.clone()
+
+
+        VA_new = VA.clone().to(device)    # (N, rA+offset)
+        VA_small = VA_for_align  # (N, rA)
+        # compute overlap: (rA, rX) = VA_small.T @ Ux
+        ov2 = (VA_small.T @ Ux)   # (rA, rX)
+        for j in range(min(VA_small.shape[1], ov2.shape[0])):
+            col = ov2[j]   # (rX,)
+            maxi = torch.argmax(torch.abs(col))
+            sign = torch.sign(col[maxi]).to(device)
+            VA_new[:, local_args.denoise_offset + j] = (1.0 - local_args.rewired_ratio_A) * VA[:, local_args.denoise_offset + j].to(device) + \
+                                    local_args.rewired_ratio_A * sign * Ux[:, maxi]
+
+        # ---- 6) Compute per-edge spectral update (sparse) ----
+        # la_for_align should correspond in length to VA_small's columns
+        lam = la_for_align.to(device)
+        # We must ensure VA_old used here aligns with lam; we will use VA.clone() as old
+        VA_old = VA.to(device)
+        VA_new_full = VA_new.to(device)
+
+        # compute per-edge delta (E,) in chunks to avoid materializing huge (E,k) tensors
+        # Use a batch size to trade compute for memory. Default edge_update_batch edges per chunk.
+        batch_size = local_args.edge_update_batch
+        E_total = edge_index.size(1)
+        edge_delta = torch.empty((E_total,), dtype=edge_weight.dtype, device=edge_weight.device)
+        src_all, dst_all = edge_index
+        # ensure lam is on same device as VA tensors
+        lam_dev = lam.to(VA_old.device)
+        for start in range(0, E_total, batch_size):
+            end = min(start + batch_size, E_total)
+            idx = slice(start, end)
+            src_idx = src_all[idx]
+            dst_idx = dst_all[idx]
+
+            src_old = VA_old[src_idx]
+            dst_old = VA_old[dst_idx]
+            src_new = VA_new_full[src_idx]
+            dst_new = VA_new_full[dst_idx]
+
+            diff = (src_new * dst_new) - (src_old * dst_old)  # (batch, k)
+            # compute chunk-wise delta and store
+            edge_delta[idx] = (diff @ lam_dev).to(edge_weight.device)
+
+        edge_weight = edge_weight + edge_delta  # update weights (might become negative or >1)
+
+        # ---- 7) Score edges for pruning (simple combination of feature & structural similarity) ----
+        # feature similarity
+        src, dst = edge_index
+        feat_sim = ( (Ux[src] * Ux[dst]).sum(dim=1) )   # (E,)
+        struct_sim = ( (VA_new_full[src] * VA_new_full[dst]).sum(dim=1) )  # (E,)
+        score = local_args.alpha_feat * feat_sim + local_args.beta_struct * struct_sim
+        # prune edges by global keep fraction, with minimal re-add behavior
+        edge_index, edge_weight = prune_edges(edge_index, edge_weight, score, N, keep=local_args.prune_keep_fraction, min_degree=1)
+
+        # coalesce duplicates (if any) using torch_sparse.coalesce if available
+        try:
+            from torch_sparse import coalesce
+            edge_index, edge_weight = coalesce(edge_index, edge_weight, N, N)
+        except Exception:
+            # simple fallback: nothing (assume no duplicates)
+            pass
+
+        # end iteration — optionally log stats
+        if local_args.wandb_log:
+            import wandb
+            wandb.init(project="Denoising Products", config=local_args)
+            wandb.log({"denoise/edges": edge_weight.nonzero().size(0)})
+        else:
+            if iteration % max(1, (local_args.denoise_iterations // 5)) == 0:
+                print(f"Iteration {iteration}: edges {edge_weight.size(0)}")
+
+    # If user expects binary adjacency, threshold weights back to 0/1
+    if not local_args.use_edge_attr:
+        # threshold at zero
+        mask_keep = edge_weight > 0
+        edge_index = edge_index[:, mask_keep]
+        edge_weight = None
+    else:
+        # keep weights and attach as edge_attr
+        edge_weight = edge_weight
+
+    # final feature X: keep on cpu or device depending on original data
+    X_out = X.cpu() if data.x.device.type == 'cpu' else X
+
+    # Defining train, validation, and test masks for ogbn-products
+    split =  dataset.get_idx_split()
+    train_mask = torch.zeros(N, dtype=torch.bool)
+    val_mask = torch.zeros(N, dtype=torch.bool)
+    test_mask = torch.zeros(N, dtype=torch.bool)
+
+    # Assigning masks based on PyG splits
+    train_mask[split["train"]] = True
+    val_mask[split["train"]] = True
+    test_mask[split["train"]] = True
+
+    if edge_weight is None:
+        new_data = Data(x=X_out, edge_index=edge_index.cpu(), y=data.y,
+                        train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
+    else:
+        new_data = Data(x=X_out, edge_index=edge_index.cpu(), edge_attr=edge_weight.cpu(),
+                        y=data.y, train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
+
     return new_data

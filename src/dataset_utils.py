@@ -1,5 +1,10 @@
 import torch
 
+
+# imports for OGB
+from ogb.nodeproppred import NodePropPredDataset
+import torch_geometric.transforms as T
+
 import os
 import os.path as osp
 import pickle
@@ -168,7 +173,22 @@ def DataLoader(name, normalize_data):
     else:
         name = name.lower()
 
-    if name in ['cora', 'citeseer', 'pubmed']:
+    # Custom dataloader for ogbn-products
+    if name in ["ogbn-products"]:
+        root_path = '../'
+        path = osp.join(root_path, 'data', name)
+
+        # Load OGB dataset
+        dataset = NodePropPredDataset(name=name, root=path)
+
+        # Convert to PyG Data object
+        data = from_ogb_node_proppred(dataset)[0]
+
+        # Apply optional NormalizeFeatures() to match Planetoid/Amazon logic
+        if normalize_data:
+            data = T.NormalizeFeatures()(data)
+
+    elif name in ['cora', 'citeseer', 'pubmed']:
         root_path = '../'
         path = osp.join(root_path, 'data', name)
         if normalize_data:
